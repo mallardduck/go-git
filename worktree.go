@@ -1142,20 +1142,10 @@ func (w *Worktree) checkoutChangeRegularFile(cfg *config.Config,
 // write_entry.
 // https://github.com/git/git/blob/v2.54.0/entry.c#L50
 func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string) error {
-	var dirs []string
-	for dir := filepath.Dir(name); dir != "." && dir != "" && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
-		dirs = append(dirs, dir)
-	}
-	// Leading components, shallowest-first: removing the shallowest symlink
-	// invalidates every component beneath it, so a single removal is enough.
-	for _, dir := range slices.Backward(dirs) {
-		fi, err := fs.Lstat(dir)
-		if err != nil {
-			continue
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fs.Remove(dir)
-		}
+	// Leading components: removing the shallowest symlink invalidates every
+	// component beneath it, so a single removal is enough.
+	if dir := fs.leadingSymlink(name); dir != "" {
+		return fs.Remove(dir)
 	}
 	// Final component: an existing symlink here would be followed by the
 	// subsequent OpenFile/Symlink/MkdirAll, so replace it.

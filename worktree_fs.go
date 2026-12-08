@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/go-git/go-billy/v6"
@@ -72,6 +73,53 @@ type worktreeFilesystem struct {
 	// rather than a runtime.GOOS test so both hosts' policies are
 	// reachable from a test on either.
 	win32 bool
+
+	// realDirs, when not nil, caches leading directories that Lstat found
+	// to be real directories, so the leading-symlink checks of a bulk
+	// checkout do not stat every leading directory of every file again.
+	// It mirrors upstream Git's lstat_cache (symlinks.c). A directory is
+	// only cached once all of its ancestors are, so an uncached directory
+	// has no cached descendants. Only the wrapper returned by
+	// withDirCache, which a single checkout or reset owns, has one: the
+	// cache assumes the worktree changes only through this wrapper while
+	// it is in use.
+	realDirs map[string]struct{}
+}
+
+// withDirCache returns a copy of sfs that caches the leading directories it
+// has validated. The copy must be used by a single operation, and the
+// worktree must not be changed other than through it while it is in use.
+func (sfs *worktreeFilesystem) withDirCache() *worktreeFilesystem {
+	c := *sfs
+	c.realDirs = make(map[string]struct{})
+	return &c
+}
+
+// forgetDir drops p and every cached directory beneath it. As a directory is
+// only cached after its ancestors, nothing beneath an uncached p is cached.
+func (sfs *worktreeFilesystem) forgetDir(p string) {
+	if sfs.realDirs == nil {
+		return
+	}
+	p = filepath.Clean(p)
+	if _, ok := sfs.realDirs[p]; !ok {
+		return
+	}
+	prefix := p + string(filepath.Separator)
+	for dir := range sfs.realDirs {
+		if dir == p || strings.HasPrefix(dir, prefix) {
+			delete(sfs.realDirs, dir)
+		}
+	}
+}
+
+// forgetAllDirs empties the cache. Symlink and Rename use it: they can put a
+// symlink where a directory was, and a case-insensitive or normalising
+// filesystem can give that path a spelling other than the cached one.
+func (sfs *worktreeFilesystem) forgetAllDirs() {
+	if sfs.realDirs != nil {
+		clear(sfs.realDirs)
+	}
 }
 
 func newWorktreeFilesystem(fs billy.Filesystem, protectNTFS, protectHFS bool) *worktreeFilesystem {
@@ -115,6 +163,7 @@ func (sfs *worktreeFilesystem) Remove(filename string) error {
 	if err := sfs.validWritePath(filename); err != nil {
 		return fmt.Errorf("remove: %w", err)
 	}
+	defer sfs.forgetDir(filename)
 	return sfs.Filesystem.Remove(filename)
 }
 
@@ -122,6 +171,7 @@ func (sfs *worktreeFilesystem) Rename(from, to string) error {
 	if err := sfs.validWritePath(from, to); err != nil {
 		return fmt.Errorf("rename: %w", err)
 	}
+	defer sfs.forgetAllDirs()
 	return sfs.Filesystem.Rename(from, to)
 }
 
@@ -149,6 +199,7 @@ func (sfs *worktreeFilesystem) Symlink(target, link string) error {
 	if err := sfs.validWritePath(link); err != nil {
 		return fmt.Errorf("symlink: %w", err)
 	}
+	defer sfs.forgetAllDirs()
 	return sfs.Filesystem.Symlink(target, link)
 }
 
@@ -206,6 +257,9 @@ func (sfs *worktreeFilesystem) Chroot(path string) (billy.Filesystem, error) {
 	if fi, err := sfs.Filesystem.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("chroot: invalid path %q: is a symlink", path)
 	}
+	// The sub-filesystem writes past this wrapper, so the cache could no
+	// longer see every change.
+	sfs.realDirs = nil
 	return sfs.Filesystem.Chroot(path)
 }
 
@@ -325,20 +379,48 @@ func (sfs *worktreeFilesystem) validWritePath(paths ...string) error {
 // in unlink_entry (entry.c).
 func (sfs *worktreeFilesystem) validNoLeadingSymlink(paths ...string) error {
 	for _, p := range paths {
-		for dir := filepath.Dir(p); dir != "." && dir != "" && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
-			fi, err := sfs.Filesystem.Lstat(dir)
-			if err != nil {
-				// A missing ancestor is materialised as a real directory.
-				// Any other Lstat error is left for the operation itself
-				// to surface.
-				continue
-			}
-			if fi.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("invalid path %q: %w: %q", p, errLeadingSymlink, dir)
-			}
+		if dir := sfs.leadingSymlink(p); dir != "" {
+			return fmt.Errorf("invalid path %q: %w: %q", p, errLeadingSymlink, dir)
 		}
 	}
 	return nil
+}
+
+// leadingSymlink returns the shallowest leading directory of p that is a
+// symlink on the underlying filesystem, or "" when there is none. With a
+// directory cache, the leading directories already found to be real are not
+// stat'ed again, and those found now are added to it.
+func (sfs *worktreeFilesystem) leadingSymlink(p string) string {
+	var buf [8]string
+	dirs := buf[:0]
+	for dir := filepath.Dir(p); dir != "." && dir != "" && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
+		if _, ok := sfs.realDirs[dir]; ok {
+			// Its ancestors are cached too.
+			break
+		}
+		dirs = append(dirs, dir)
+	}
+
+	cacheable := sfs.realDirs != nil
+	for _, dir := range slices.Backward(dirs) {
+		fi, err := sfs.Filesystem.Lstat(dir)
+		if err != nil {
+			// A missing ancestor is materialised as a real directory.
+			// Any other Lstat error is left for the operation itself
+			// to surface.
+			cacheable = false
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return dir
+		}
+		if cacheable && fi.IsDir() {
+			sfs.realDirs[dir] = struct{}{}
+		} else {
+			cacheable = false
+		}
+	}
+	return ""
 }
 
 // validSymlinkName checks the per-component name of a symlink for

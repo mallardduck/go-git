@@ -2395,3 +2395,134 @@ func TestStatusWalkRefusesLeadingSymlinks(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 }
+
+// lstatCountingFS counts the Lstat calls that reach the filesystem beneath a
+// worktreeFilesystem.
+type lstatCountingFS struct {
+	billy.Filesystem
+	lstats int
+}
+
+func (fs *lstatCountingFS) Lstat(name string) (os.FileInfo, error) {
+	fs.lstats++
+	return fs.Filesystem.Lstat(name)
+}
+
+// TestWorktreeFilesystemDirCacheSkipsValidatedDirs covers the leading
+// directory cache a bulk checkout uses: once a directory has been found to
+// be real, the leading-symlink check of another path beneath it does not
+// stat it again, as upstream Git's lstat_cache does not.
+func TestWorktreeFilesystemDirCacheSkipsValidatedDirs(t *testing.T) {
+	t.Parallel()
+
+	under := &lstatCountingFS{Filesystem: memfs.New()}
+	require.NoError(t, under.MkdirAll("a/b/c", 0o755))
+	fs := newWorktreeFilesystem(under, false, false).withDirCache()
+
+	require.NoError(t, fs.validNoLeadingSymlink("a/b/c/f1"))
+	assert.Equal(t, 3, under.lstats, "the first path stats each leading directory")
+
+	under.lstats = 0
+	require.NoError(t, fs.validNoLeadingSymlink("a/b/c/f2"))
+	assert.Equal(t, 0, under.lstats, "a sibling needs no stat")
+
+	require.NoError(t, under.MkdirAll("a/b/d", 0o755))
+	under.lstats = 0
+	require.NoError(t, fs.validNoLeadingSymlink("a/b/d/f"))
+	assert.Equal(t, 1, under.lstats, "only the directory not yet seen is stat'ed")
+
+	plain := newWorktreeFilesystem(under, false, false)
+	under.lstats = 0
+	require.NoError(t, plain.validNoLeadingSymlink("a/b/c/f1"))
+	assert.Equal(t, 3, under.lstats, "without a cache every leading directory is stat'ed")
+}
+
+// TestWorktreeFilesystemDirCacheSeesSymlinksWrittenThroughIt covers the
+// cache's invalidation: a cached directory replaced by a symlink through the
+// wrapper must be refused again, as must one moved aside by Rename.
+func TestWorktreeFilesystemDirCacheSeesSymlinksWrittenThroughIt(t *testing.T) {
+	t.Parallel()
+
+	t.Run("symlink", func(t *testing.T) {
+		t.Parallel()
+		under := memfs.New()
+		require.NoError(t, under.MkdirAll("a/b", 0o755))
+		fs := newWorktreeFilesystem(under, false, false).withDirCache()
+		require.NoError(t, fs.validNoLeadingSymlink("a/b/f"))
+
+		require.NoError(t, fs.Remove("a/b"))
+		require.NoError(t, fs.Symlink("/elsewhere", "a/b"))
+		require.ErrorIs(t, fs.validNoLeadingSymlink("a/b/f"), errLeadingSymlink)
+	})
+
+	t.Run("rename", func(t *testing.T) {
+		t.Parallel()
+		under := memfs.New()
+		require.NoError(t, under.MkdirAll("a/b", 0o755))
+		require.NoError(t, under.MkdirAll("tmp", 0o755))
+		require.NoError(t, under.Symlink("/elsewhere", "tmp/link"))
+		fs := newWorktreeFilesystem(under, false, false).withDirCache()
+		require.NoError(t, fs.validNoLeadingSymlink("a/b/f"))
+
+		require.NoError(t, fs.Rename("a/b", "tmp/b"))
+		require.NoError(t, fs.Rename("tmp/link", "a/b"))
+		require.ErrorIs(t, fs.validNoLeadingSymlink("a/b/f"), errLeadingSymlink)
+	})
+
+	t.Run("remove forgets only the removed subtree", func(t *testing.T) {
+		t.Parallel()
+		under := &lstatCountingFS{Filesystem: memfs.New()}
+		require.NoError(t, under.MkdirAll("a/b", 0o755))
+		fs := newWorktreeFilesystem(under, false, false).withDirCache()
+		require.NoError(t, fs.validNoLeadingSymlink("a/b/f"))
+
+		require.NoError(t, fs.Remove("a/b"))
+		assert.NotContains(t, fs.realDirs, "a/b")
+		assert.Contains(t, fs.realDirs, "a")
+	})
+
+	t.Run("chroot disables the cache", func(t *testing.T) {
+		t.Parallel()
+		under := memfs.New()
+		require.NoError(t, under.MkdirAll("a/b", 0o755))
+		fs := newWorktreeFilesystem(under, false, false).withDirCache()
+		require.NoError(t, fs.validNoLeadingSymlink("a/b/f"))
+
+		_, err := fs.Chroot("a")
+		require.NoError(t, err)
+		assert.Nil(t, fs.realDirs)
+	})
+}
+
+// TestResetCachesLeadingDirectories checks that a checkout stats each leading
+// directory about once rather than once per file beneath it.
+func TestResetCachesLeadingDirectories(t *testing.T) {
+	t.Parallel()
+
+	const files = 50
+	src := memfs.New()
+	r, err := Init(memory.NewStorage(), WithWorkTree(src))
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+	w, err := r.Worktree()
+	require.NoError(t, err)
+	for i := range files {
+		require.NoError(t, util.WriteFile(src, fmt.Sprintf("a/b/c/f%d", i), []byte("x"), 0o644))
+	}
+	_, err = w.Add(".")
+	require.NoError(t, err)
+	commit, err := w.Commit("init", &CommitOptions{Author: defaultSignature()})
+	require.NoError(t, err)
+
+	dst := &lstatCountingFS{Filesystem: memfs.New()}
+	r2, err := Open(r.Storer, dst)
+	require.NoError(t, err)
+	defer func() { _ = r2.Close() }()
+	w2, err := r2.Worktree()
+	require.NoError(t, err)
+	require.NoError(t, w2.Reset(&ResetOptions{Commit: commit, Mode: HardReset}))
+
+	// Each file needs its own final-component check; the three leading
+	// directories add only a handful more across the whole checkout.
+	assert.Less(t, dst.lstats, 2*files, "leading directories are stat'ed per file")
+}

@@ -25,8 +25,9 @@ func isSymlinkWindowsNonAdmin(error) bool {
 	return false
 }
 
-// reusableRootFS returns the default worktree filesystem. On js, osfs is
-// backed by an in-memory filesystem, so there is no *os.Root to reuse.
+// reusableRootFS returns the default worktree filesystem with a cache of the
+// leading directories it validates. On js, osfs is backed by an in-memory
+// filesystem, so there is no *os.Root to reuse.
 func (w *Worktree) reusableRootFS() (*worktreeFilesystem, func()) {
-	return w.filesystem, func() {}
+	return w.filesystem.withDirCache(), func() {}
 }
