@@ -2488,16 +2488,21 @@ func TestStatusWalkRefusesLeadingSymlinks(t *testing.T) {
 	require.NoError(t, f.Close())
 }
 
-// lstatCountingFS counts the Lstat calls that reach the filesystem beneath a
-// worktreeFilesystem.
-type lstatCountingFS struct {
+// countingFS counts the Lstat and ReadDir calls that reach the filesystem
+// beneath a worktreeFilesystem.
+type countingFS struct {
 	billy.Filesystem
-	lstats int
+	lstats, readDirs int
 }
 
-func (fs *lstatCountingFS) Lstat(name string) (os.FileInfo, error) {
+func (fs *countingFS) Lstat(name string) (os.FileInfo, error) {
 	fs.lstats++
 	return fs.Filesystem.Lstat(name)
+}
+
+func (fs *countingFS) ReadDir(name string) ([]gofs.DirEntry, error) {
+	fs.readDirs++
+	return fs.Filesystem.ReadDir(name)
 }
 
 // TestWorktreeFilesystemDirCacheSkipsValidatedDirs covers the leading
@@ -2507,7 +2512,7 @@ func (fs *lstatCountingFS) Lstat(name string) (os.FileInfo, error) {
 func TestWorktreeFilesystemDirCacheSkipsValidatedDirs(t *testing.T) {
 	t.Parallel()
 
-	under := &lstatCountingFS{Filesystem: memfs.New()}
+	under := &countingFS{Filesystem: memfs.New()}
 	require.NoError(t, under.MkdirAll("a/b/c", 0o755))
 	fs := newWorktreeFilesystem(under, false, false).withDirCache()
 
@@ -2563,7 +2568,7 @@ func TestWorktreeFilesystemDirCacheSeesSymlinksWrittenThroughIt(t *testing.T) {
 
 	t.Run("remove forgets only the removed subtree", func(t *testing.T) {
 		t.Parallel()
-		under := &lstatCountingFS{Filesystem: memfs.New()}
+		under := &countingFS{Filesystem: memfs.New()}
 		require.NoError(t, under.MkdirAll("a/b", 0o755))
 		fs := newWorktreeFilesystem(under, false, false).withDirCache()
 		require.NoError(t, fs.validNoLeadingSymlink("a/b/f"))
@@ -2606,7 +2611,7 @@ func TestResetCachesLeadingDirectories(t *testing.T) {
 	commit, err := w.Commit("init", &CommitOptions{Author: defaultSignature()})
 	require.NoError(t, err)
 
-	dst := &lstatCountingFS{Filesystem: memfs.New()}
+	dst := &countingFS{Filesystem: memfs.New()}
 	r2, err := Open(r.Storer, dst)
 	require.NoError(t, err)
 	defer func() { _ = r2.Close() }()
@@ -2682,7 +2687,7 @@ func TestCheckoutLstatsOnOperationFS(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, util.RemoveAll(fs, "a"))
 
-			counter := &lstatCountingFS{}
+			counter := &countingFS{}
 			w.wrapOperationFS = func(under billy.Filesystem) billy.Filesystem {
 				counter.Filesystem = under
 				return counter
@@ -2698,4 +2703,42 @@ func TestCheckoutLstatsOnOperationFS(t *testing.T) {
 			assert.LessOrEqual(t, counter.lstats, tc.maxLstats)
 		})
 	}
+}
+
+// TestWorktreeWalkUsesOperationFS checks that Reset and Status walk the
+// worktree through the filesystem the operation opens, and so share its
+// os.Root and leading directory cache, rather than through the worktree
+// filesystem, which opens a new os.Root for every call.
+func TestWorktreeWalkUsesOperationFS(t *testing.T) {
+	t.Parallel()
+
+	r, err := PlainInit(t.TempDir(), false)
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+	w, err := r.Worktree()
+	require.NoError(t, err)
+
+	for i := range 10 {
+		require.NoError(t, util.WriteFile(w.Filesystem(), fmt.Sprintf("a/b/f%d", i), []byte("x"), 0o644))
+	}
+	_, err = w.Add(".")
+	require.NoError(t, err)
+	commit, err := w.Commit("init", &CommitOptions{Author: defaultSignature()})
+	require.NoError(t, err)
+
+	counter := &countingFS{}
+	w.wrapOperationFS = func(under billy.Filesystem) billy.Filesystem {
+		counter.Filesystem = under
+		return counter
+	}
+
+	require.NoError(t, w.Reset(&ResetOptions{Commit: commit, Mode: HardReset}))
+	// The root, a and a/b.
+	assert.GreaterOrEqual(t, counter.readDirs, 3, "reset must walk through the operation's filesystem")
+
+	counter.readDirs = 0
+	status, err := w.Status()
+	require.NoError(t, err)
+	assert.True(t, status.IsClean())
+	assert.GreaterOrEqual(t, counter.readDirs, 3, "status must walk through the operation's filesystem")
 }

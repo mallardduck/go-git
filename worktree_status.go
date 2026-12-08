@@ -141,18 +141,24 @@ func nameFromAction(ch *merkletrie.Change) string {
 	return name
 }
 
+// diffStagingWithWorktree compares the stored index with the worktree. The
+// worktree side of the returned changes must not be read further: only
+// their names and actions are valid once it returns.
 func (w *Worktree) diffStagingWithWorktree(cfg *config.Config, reverse, excludeIgnoredChanges bool) (merkletrie.Changes, error) {
 	idx, err := w.r.Storer.Index()
 	if err != nil {
 		return nil, err
 	}
-	return w.diffIndexWithWorktree(cfg, idx, reverse, excludeIgnoredChanges)
+	fs, closeFS := w.reusableRootFS()
+	defer closeFS()
+	return w.diffIndexWithWorktree(cfg, fs, idx, reverse, excludeIgnoredChanges)
 }
 
 // diffIndexWithWorktree is diffStagingWithWorktree for idx, which need not be
 // the stored index: a reset compares the worktree with the index it is about
-// to store.
-func (w *Worktree) diffIndexWithWorktree(cfg *config.Config, idx *index.Index, reverse, excludeIgnoredChanges bool) (merkletrie.Changes, error) {
+// to store. The worktree is walked through fs, the filesystem the operation
+// uses, so the walk shares its open root and leading directory cache.
+func (w *Worktree) diffIndexWithWorktree(cfg *config.Config, fs *worktreeFilesystem, idx *index.Index, reverse, excludeIgnoredChanges bool) (merkletrie.Changes, error) {
 	from := mindex.NewRootNodeWithOptions(idx, mindex.RootNodeOptions{
 		UpholdExecutableBit: cfg.Core.FileMode,
 	})
@@ -189,7 +195,7 @@ func (w *Worktree) diffIndexWithWorktree(cfg *config.Config, idx *index.Index, r
 	// reports an untracked directory named like a .git alias, such as
 	// git~1, as it does any other. That policy is for names taken from trees,
 	// the index and .gitmodules. Reads still refuse a leading symlink.
-	to := filesystem.NewRootNodeWithOptions(w.filesystem.walkFilesystem(), submodules, fsOpts)
+	to := filesystem.NewRootNodeWithOptions(fs.walkFilesystem(), submodules, fsOpts)
 
 	if reverse {
 		return merkletrie.DiffTree(to, from, diffTreeIsEquals)
