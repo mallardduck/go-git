@@ -1486,6 +1486,98 @@ func TestForceCheckoutReplacesLeadingSymlink(t *testing.T) {
 	}
 }
 
+// TestForceCheckoutReplacesFinalSymlink covers a symlink planted where a
+// checkout writes a regular file: the checkout must replace the link
+// rather than write, or create, its target. On a case-insensitive
+// filesystem the link may also be spelled differently from the tree
+// entry, which the worktree diff then reports as a new file instead of a
+// modified one.
+func TestForceCheckoutReplacesFinalSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks")
+	}
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		// link is the planted symlink's name, entry the tree path.
+		link, entry string
+		// dangling plants a link to a file that does not exist yet.
+		dangling        bool
+		caseInsensitive bool
+	}{
+		{name: "same name", link: "s", entry: "s"},
+		{name: "same name, dangling", link: "s", entry: "s", dangling: true},
+		{name: "same name, nested", link: "d/s", entry: "d/s"},
+		{name: "case alias", link: "s", entry: "S", caseInsensitive: true},
+		{name: "case alias, dangling", link: "s", entry: "S", dangling: true, caseInsensitive: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			if tc.caseInsensitive && !isCaseInsensitiveDir(t, dir) {
+				t.Skip("needs a case-insensitive filesystem")
+			}
+
+			r, err := PlainInit(dir, false)
+			require.NoError(t, err)
+			defer func() { _ = r.Close() }()
+			w, err := r.Worktree()
+			require.NoError(t, err)
+
+			require.NoError(t, util.WriteFile(w.Filesystem(), "README", []byte("init"), 0o644))
+			_, err = w.Add("README")
+			require.NoError(t, err)
+			initHash, err := w.Commit("initial commit\n", &CommitOptions{Author: defaultSignature()})
+			require.NoError(t, err)
+			initCommit, err := r.CommitObject(initHash)
+			require.NoError(t, err)
+
+			attack := buildCommitWithEntry(t, r.Storer, initCommit, initHash, tc.entry, filemode.Regular)
+
+			victim := filepath.Join(t.TempDir(), "victim")
+			if !tc.dangling {
+				require.NoError(t, os.WriteFile(victim, []byte("keep"), 0o644))
+			}
+			linkPath := filepath.Join(dir, filepath.FromSlash(tc.link))
+			require.NoError(t, os.MkdirAll(filepath.Dir(linkPath), 0o755))
+			require.NoError(t, os.Symlink(victim, linkPath))
+
+			require.NoError(t, w.Checkout(&CheckoutOptions{Hash: attack.Hash, Force: true}))
+
+			data, err := os.ReadFile(victim)
+			if tc.dangling {
+				require.ErrorIs(t, err, os.ErrNotExist, "checkout created the target of a dangling symlink")
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "keep", string(data), "checkout wrote through the symlink")
+			}
+
+			entryPath := filepath.Join(dir, filepath.FromSlash(tc.entry))
+			fi, err := os.Lstat(entryPath)
+			require.NoError(t, err)
+			require.True(t, fi.Mode().IsRegular(), "%s must be a regular file, got %s", tc.entry, fi.Mode())
+			data, err = os.ReadFile(entryPath)
+			require.NoError(t, err)
+			require.Equal(t, "exploit", string(data))
+		})
+	}
+}
+
+// isCaseInsensitiveDir reports whether names in dir are matched without
+// regard to case.
+func isCaseInsensitiveDir(t *testing.T, dir string) bool {
+	t.Helper()
+	probe := filepath.Join(dir, "case-probe")
+	require.NoError(t, os.WriteFile(probe, nil, 0o644))
+	defer os.Remove(probe)
+	_, err := os.Lstat(filepath.Join(dir, "CASE-PROBE"))
+	return err == nil
+}
+
 // TestAddRejectsDangerousPaths drives Worktree.Add with attacker-shaped
 // names that pass the worktreeFilesystem wrapper's tolerant validPath —
 // final-position ".git" and HFS+/NTFS .git-disguise variants on
