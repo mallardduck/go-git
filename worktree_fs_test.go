@@ -2618,3 +2618,84 @@ func TestResetCachesLeadingDirectories(t *testing.T) {
 	// directories add only a handful more across the whole checkout.
 	assert.Less(t, dst.lstats, 2*files, "leading directories are stat'ed per file")
 }
+
+// TestCheckoutLstatsOnOperationFS counts the Lstat calls that reach the
+// filesystem a checkout writes through. On an os.Root-backed worktree a
+// file is created exclusively, so restoring deleted files needs no Lstat of
+// each file, only of the leading directories. Other filesystems are not
+// known to honour O_EXCL and keep the Lstat of each file.
+func TestCheckoutLstatsOnOperationFS(t *testing.T) {
+	t.Parallel()
+
+	const files = 50
+
+	cases := []struct {
+		name string
+		init func(t *testing.T) (*Repository, billy.Filesystem)
+		// minLstats and maxLstats bound the Lstat calls for restoring all
+		// the files.
+		minLstats, maxLstats int
+	}{
+		{
+			name: "os.Root",
+			init: func(t *testing.T) (*Repository, billy.Filesystem) {
+				r, err := PlainInit(t.TempDir(), false)
+				require.NoError(t, err)
+				w, err := r.Worktree()
+				require.NoError(t, err)
+				return r, w.Filesystem()
+			},
+			// The leading directories a, a/b and a/b/c only: twice for the
+			// first file, before they exist and so are not cached, and once
+			// for the second, which caches them.
+			minLstats: 0, maxLstats: 9,
+		},
+		{
+			name: "memfs",
+			init: func(t *testing.T) (*Repository, billy.Filesystem) {
+				fs := memfs.New()
+				r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+				require.NoError(t, err)
+				return r, fs
+			},
+			// One Lstat of each file, plus the leading directories as for
+			// os.Root, which the first file's final check reaches once more.
+			minLstats: files, maxLstats: files + 12,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			r, fs := tc.init(t)
+			defer func() { _ = r.Close() }()
+			w, err := r.Worktree()
+			require.NoError(t, err)
+
+			for i := range files {
+				require.NoError(t, util.WriteFile(fs, fmt.Sprintf("a/b/c/f%d", i), []byte("x"), 0o644))
+			}
+			_, err = w.Add(".")
+			require.NoError(t, err)
+			commit, err := w.Commit("init", &CommitOptions{Author: defaultSignature()})
+			require.NoError(t, err)
+			require.NoError(t, util.RemoveAll(fs, "a"))
+
+			counter := &lstatCountingFS{}
+			w.wrapOperationFS = func(under billy.Filesystem) billy.Filesystem {
+				counter.Filesystem = under
+				return counter
+			}
+			require.NoError(t, w.Reset(&ResetOptions{Commit: commit, Mode: HardReset}))
+
+			for i := range files {
+				data, err := util.ReadFile(fs, fmt.Sprintf("a/b/c/f%d", i))
+				require.NoError(t, err)
+				require.Equal(t, "x", string(data))
+			}
+			assert.GreaterOrEqual(t, counter.lstats, tc.minLstats)
+			assert.LessOrEqual(t, counter.lstats, tc.maxLstats)
+		})
+	}
+}

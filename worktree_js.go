@@ -29,5 +29,5 @@ func isSymlinkWindowsNonAdmin(error) bool {
 // leading directories it validates. On js, osfs is backed by an in-memory
 // filesystem, so there is no *os.Root to reuse.
 func (w *Worktree) reusableRootFS() (*worktreeFilesystem, func()) {
-	return w.filesystem.withDirCache(), func() {}
+	return w.operationFS(w.filesystem.Filesystem, false), func() {}
 }

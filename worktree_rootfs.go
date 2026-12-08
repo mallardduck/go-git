@@ -19,20 +19,18 @@ import (
 func (w *Worktree) reusableRootFS() (*worktreeFilesystem, func()) {
 	bos, ok := w.filesystem.Filesystem.(*osfs.BoundOS)
 	if !ok {
-		return w.filesystem.withDirCache(), func() {}
+		return w.operationFS(w.filesystem.Filesystem, false), func() {}
 	}
 	root, err := os.OpenRoot(bos.Root())
 	if err != nil {
-		return w.filesystem.withDirCache(), func() {}
+		return w.operationFS(w.filesystem.Filesystem, false), func() {}
 	}
 	rfs, err := osfs.FromRoot(root)
 	if err != nil {
 		_ = root.Close()
-		return w.filesystem.withDirCache(), func() {}
+		return w.operationFS(w.filesystem.Filesystem, false), func() {}
 	}
-	fs := newWorktreeFilesystem(rfs, w.filesystem.protectNTFS, w.filesystem.protectHFS).withDirCache()
 	// Every RootOS call goes through the os.Root, whose OpenFile honours
 	// O_EXCL as open(2) does.
-	fs.exclusiveCreate = true
-	return fs, func() { _ = root.Close() }
+	return w.operationFS(rfs, true), func() { _ = root.Close() }
 }

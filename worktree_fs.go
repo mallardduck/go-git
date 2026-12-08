@@ -101,6 +101,20 @@ func (sfs *worktreeFilesystem) withDirCache() *worktreeFilesystem {
 	return &c
 }
 
+// operationFS returns the filesystem for a single checkout or reset that
+// writes through under: the worktree's path policy, with a cache of the
+// leading directories it validates. exclusiveCreate is set when under is
+// known to honour O_EXCL; see worktreeFilesystem.exclusiveCreate.
+func (w *Worktree) operationFS(under billy.Filesystem, exclusiveCreate bool) *worktreeFilesystem {
+	if w.wrapOperationFS != nil {
+		under = w.wrapOperationFS(under)
+	}
+	fs := w.filesystem.withDirCache()
+	fs.Filesystem = under
+	fs.exclusiveCreate = exclusiveCreate
+	return fs
+}
+
 // forgetDir drops p and every cached directory beneath it. As a directory is
 // only cached after its ancestors, nothing beneath an uncached p is cached.
 func (sfs *worktreeFilesystem) forgetDir(p string) {

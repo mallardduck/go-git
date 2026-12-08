@@ -60,6 +60,13 @@ type Worktree struct {
 
 	r          *Repository
 	filesystem *worktreeFilesystem
+
+	// wrapOperationFS, when set, wraps the filesystem a single checkout or
+	// reset writes through, beneath the worktree's path policy. Tests use
+	// it to observe the calls that reach the filesystem on the path a real
+	// worktree takes, which wrapping w.filesystem itself would change. The
+	// wrapper must pass every call through unchanged.
+	wrapOperationFS func(billy.Filesystem) billy.Filesystem
 }
 
 // Filesystem returns the underlying filesystem for the worktree.
