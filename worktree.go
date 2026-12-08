@@ -1249,7 +1249,11 @@ func (w *Worktree) copyObjectToWorktree(cfg *config.Config, object *object.File,
 		}
 	}
 
-	_, err = ioutil.CopyBufferPool(dst, src)
+	// Hide the file's ReadFrom: billy's OS files embed *os.File, whose
+	// ReadFrom io.CopyBuffer would call instead of using the pooled buffer,
+	// and which falls back to io.Copy, allocating a new 32KiB buffer per
+	// file, for a source it cannot splice, such as a pack's decompressor.
+	_, err = ioutil.CopyBufferPool(struct{ io.Writer }{dst}, src)
 	return err
 }
 
