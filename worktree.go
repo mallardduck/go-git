@@ -1155,25 +1155,50 @@ func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string) er
 	return nil
 }
 
-func (w *Worktree) checkoutFile(cfg *config.Config, fs *worktreeFilesystem, f *object.File) (fi os.FileInfo, err error) {
-	// checkoutFile is the materialisation boundary for tracked entries.
-	// Remove any blocking symlink first so the subsequent OpenFile or
-	// Symlink call writes the entry itself instead of following a planted
-	// final-component link in the underlying filesystem.
-	if err := w.clearBlockingSymlinks(fs, f.Name); err != nil {
-		return nil, err
+// createWorktreeFile opens name for writing, creating or truncating it,
+// after removing any symlink in the way, so the write lands in a real file
+// inside the worktree. When the filesystem guarantees that O_EXCL refuses
+// any existing entry, symlinks included, without following it, the file is
+// first created exclusively: in the common case, where nothing is there,
+// that needs no Lstat of the final component, and only an existing entry
+// goes through clearBlockingSymlinks.
+func (w *Worktree) createWorktreeFile(fs *worktreeFilesystem, name string, perm os.FileMode) (billy.File, error) {
+	if fs.exclusiveCreate {
+		if dir := fs.leadingSymlink(name); dir != "" {
+			if err := fs.Remove(dir); err != nil {
+				return nil, err
+			}
+		}
+		f, err := fs.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if !errors.Is(err, os.ErrExist) {
+			return f, err
+		}
 	}
 
+	if err := w.clearBlockingSymlinks(fs, name); err != nil {
+		return nil, err
+	}
+	return fs.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+}
+
+func (w *Worktree) checkoutFile(cfg *config.Config, fs *worktreeFilesystem, f *object.File) (fi os.FileInfo, err error) {
 	mode, err := f.Mode.ToOSFileMode()
 	if err != nil {
 		return nil, err
 	}
 
+	// checkoutFile is the materialisation boundary for tracked entries.
+	// Any blocking symlink is removed first so the Symlink or OpenFile call
+	// writes the entry itself instead of following a planted link in the
+	// underlying filesystem.
 	if mode&os.ModeSymlink != 0 {
+		if err := w.clearBlockingSymlinks(fs, f.Name); err != nil {
+			return nil, err
+		}
 		return w.checkoutFileSymlink(fs, f)
 	}
 
-	dstFile, err := fs.OpenFile(f.Name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode.Perm())
+	dstFile, err := w.createWorktreeFile(fs, f.Name, mode.Perm())
 	if err != nil {
 		return nil, err
 	}

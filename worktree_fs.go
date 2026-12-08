@@ -84,6 +84,12 @@ type worktreeFilesystem struct {
 	// cache assumes the worktree changes only through this wrapper while
 	// it is in use.
 	realDirs map[string]struct{}
+
+	// exclusiveCreate reports that OpenFile with O_CREATE|O_EXCL fails on
+	// any existing entry, a symlink included, without following it, as
+	// open(2) and os.Root guarantee. Billy does not promise this of every
+	// implementation, so it is only set for filesystems known to keep it.
+	exclusiveCreate bool
 }
 
 // withDirCache returns a copy of sfs that caches the leading directories it

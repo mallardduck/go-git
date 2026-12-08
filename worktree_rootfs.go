@@ -30,6 +30,9 @@ func (w *Worktree) reusableRootFS() (*worktreeFilesystem, func()) {
 		_ = root.Close()
 		return w.filesystem.withDirCache(), func() {}
 	}
-	return newWorktreeFilesystem(rfs, w.filesystem.protectNTFS, w.filesystem.protectHFS).withDirCache(),
-		func() { _ = root.Close() }
+	fs := newWorktreeFilesystem(rfs, w.filesystem.protectNTFS, w.filesystem.protectHFS).withDirCache()
+	// Every RootOS call goes through the os.Root, whose OpenFile honours
+	// O_EXCL as open(2) does.
+	fs.exclusiveCreate = true
+	return fs, func() { _ = root.Close() }
 }
